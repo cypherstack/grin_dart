@@ -54,10 +54,17 @@ import 'grin_wallet_event.dart';
 /// [GrinNodeException] whose `details['reason']` is `network_disabled`, and
 /// no connection is opened. That covers [getChainHeight], [scan],
 /// [estimateFee], [initSend], [sendHttp], [receiveSlatepack],
-/// [issueInvoice], [processInvoice], [repost], [cancelTransaction] and
-/// [verifyPaymentProof]; [getBalance] and [getTransactions] with
+/// [issueInvoice], [processInvoice], [repost], [cancelTransaction],
+/// [kernelHeight] and [verifyPaymentProof]; [getBalance] and [getTransactions] with
 /// `refreshFromNode`; and [finalizeSlatepack] and [finalizeInvoice] with
 /// `broadcast`. The rest work from the wallet's own data.
+///
+/// Before the first of those calls reaches a node, the wallet asks it for
+/// its network's genesis block. A node on another network fails the call
+/// with a [GrinNodeException] whose [GrinException.wrongNetwork] is true,
+/// and every later call asks again. A node that does not answer the check
+/// is asked again after five minutes; calls meanwhile go ahead and report
+/// its errors as they would anyway.
 ///
 /// Call [close] when you are done.
 abstract interface class GrinWalletApi {
@@ -139,6 +146,11 @@ abstract interface class GrinWalletApi {
   ///
   /// A direct call that is not queued and takes no wallet lock, so it
   /// answers while a scan runs.
+  ///
+  /// `scannedHeight` can be an estimate taken in the middle of a batch, so
+  /// it may run ahead of what is saved. `savedHeight` only moves when a
+  /// batch is saved to the wallet database: to keep a resume point while a
+  /// scan runs, store `savedHeight` and start the next [scan] one above it.
   GrinScanProgress scanProgress();
 
   /// Stops every [scan] that has been called and has not completed yet. A
@@ -263,7 +275,8 @@ abstract interface class GrinWalletApi {
   /// keep a plain kernel and the TTL this wallet set, and when a payment
   /// proof was requested it must carry one for exactly the requested
   /// address. An answer that fails those checks throws [GrinSlateException]
-  /// or [GrinTransactionException] and leaves nothing in the history.
+  /// or [GrinTransactionException] whose [GrinException.badAnswer] is true,
+  /// and leaves nothing in the history.
   ///
   /// A clearnet `http(s)://` target without a SOCKS proxy is reached
   /// directly, so the recipient's server learns the device's IP address.
@@ -383,6 +396,21 @@ abstract interface class GrinWalletApi {
   /// [GrinTransactionException] when it is confirmed, a coinbase or already
   /// cancelled.
   Future<void> cancelTransaction({int? txId, String? slateId});
+
+  /// The height of the block that holds the kernel with [excess], or null
+  /// when the node has no such kernel.
+  ///
+  /// [excess] is the hex `kernelExcess` of a [GrinTxLogEntry], 66 hex
+  /// digits; anything else throws [GrinInvalidArgumentException]. The node
+  /// searches from [minHeight], which should be the entry's
+  /// `kernelLookupMinHeight`; null or 0 searches the whole chain, and a
+  /// negative [minHeight] throws [ArgumentError].
+  ///
+  /// Use it for a confirmed entry whose `confirmedHeight` is null, such as
+  /// a send with no change: ask once and keep the answer. It asks the
+  /// wallet's node and changes no wallet state. Throws [GrinNodeException]
+  /// when the node cannot be reached.
+  Future<int?> kernelHeight({required String excess, int? minHeight});
 
   /// Exports the payment proof of a finalized send that asked for one.
   ///

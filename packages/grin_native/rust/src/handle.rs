@@ -14,6 +14,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use grin_core::global::{self, ChainTypes};
 use grin_keychain::ExtKeychain;
@@ -23,7 +24,7 @@ use grin_wallet_impls::DefaultLCProvider;
 use grin_wallet_libwallet::WalletInst;
 use zeroize::Zeroize;
 
-use crate::config::{FfiNodeClient, NodeSettings};
+use crate::config::{node_on_chain, wrong_network, FfiNodeClient, NodeSettings, CHAIN_CHECK_RETRY};
 use crate::error::{GrinError, GrinErrorCode};
 
 /// Lifecycle provider of every wallet in this crate.
@@ -59,6 +60,10 @@ pub enum ScanStart {
 pub struct ScanProgressState {
     flags: AtomicU8,
     pub scanned_height: AtomicU64,
+    /// The last height of the last batch the scan saved to the wallet
+    /// database. Unlike `scanned_height` it never takes an estimate from a
+    /// progress message, so a scan resumed from one above it misses nothing.
+    pub saved_height: AtomicU64,
     pub tip_height: AtomicU64,
     pub start_height: AtomicU64,
 }
@@ -122,11 +127,14 @@ impl ScanProgressState {
         self.should_stop()
     }
 
-    /// Resets the heights for a scan that is starting at `start`.
+    /// Resets the heights for a scan that is starting at `start`. Nothing
+    /// is saved yet, so the saved height is one below the start.
     pub fn reset(&self, start: u64) {
         self.start_height.store(start, Ordering::Release);
         self.tip_height.store(0, Ordering::Release);
         self.scanned_height.store(0, Ordering::Release);
+        self.saved_height
+            .store(start.saturating_sub(1), Ordering::Release);
     }
 
     /// Percentage of the current or last scan range covered, 0 to 100.
@@ -211,9 +219,43 @@ impl WalletSession {
     }
 
     /// Fails with a Node error, before anything is read or sent, when the
-    /// wallet's network is turned off.
+    /// wallet's network is turned off, or when the node answers that it is
+    /// on another chain (`details.reason` "wrong_network"). The chain is
+    /// checked once per node setting. A node that does not answer is left
+    /// unchecked, the call goes on to report it the way it always does, and
+    /// the check waits [`CHAIN_CHECK_RETRY`] before it asks again.
     pub fn require_network(&self) -> Result<(), GrinError> {
-        self.node_settings().require_enabled()
+        let settings = {
+            let node = self.node_settings();
+            node.require_enabled()?;
+            if node.chain_checked
+                || node
+                    .chain_check_retry_at
+                    .is_some_and(|at| Instant::now() < at)
+            {
+                return Ok(());
+            }
+            node.clone()
+        };
+        // Without the settings lock: the request can take the whole timeout.
+        let mut client = settings.http_client()?;
+        match node_on_chain(&mut client, self.chain_type) {
+            Ok(true) => {
+                let mut node = self.node_settings();
+                if node.same_endpoint(&settings) {
+                    node.chain_checked = true;
+                }
+                Ok(())
+            }
+            Ok(false) => Err(wrong_network(self.chain_type)),
+            Err(_) => {
+                let mut node = self.node_settings();
+                if node.same_endpoint(&settings) {
+                    node.chain_check_retry_at = Some(Instant::now() + CHAIN_CHECK_RETRY);
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Clones the wallet's node client so network calls run without the
@@ -665,6 +707,18 @@ mod tests {
         assert_eq!(s.progress_pct(), 50);
         s.scanned_height.store(500, Ordering::Release);
         assert_eq!(s.progress_pct(), 100);
+    }
+
+    #[test]
+    fn reset_puts_the_saved_height_below_the_start() {
+        let s = ScanProgressState::default();
+        assert_eq!(s.saved_height.load(Ordering::Acquire), 0);
+        s.reset(10);
+        assert_eq!(s.saved_height.load(Ordering::Acquire), 9);
+        s.reset(1);
+        assert_eq!(s.saved_height.load(Ordering::Acquire), 0);
+        s.reset(0);
+        assert_eq!(s.saved_height.load(Ordering::Acquire), 0);
     }
 
     #[test]

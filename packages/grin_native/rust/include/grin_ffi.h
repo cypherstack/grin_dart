@@ -101,12 +101,17 @@ struct GrinFfiResult grin_wallet_get_balance(uint64_t handle,
                                              uint64_t min_confirms);
 
 /*
- Checks a node without a wallet: `get_version` then `get_tip`. Neither call
- reads the chain type, so this needs no network parameter.
+ Checks a node without a wallet: `get_version`, then `get_tip`. With a
+ `network` of 0 (mainnet) or 1 (testnet) it then asks for that chain's
+ genesis kernel at height 0, because both networks answer the first two
+ calls; a node on another chain fails with a Node error whose
+ `details.reason` is "wrong_network". A negative `network` skips that
+ check, and the test chains (2 and 3) have none.
  */
 struct GrinFfiResult grin_node_test_connection(const char *node_url,
                                                const char *api_secret,
-                                               const char *socks_proxy);
+                                               const char *socks_proxy,
+                                               int32_t network);
 
 /*
  Creates a wallet in `<wallet_dir>/wallet_data` and opens it. `mnemonic`
@@ -218,7 +223,9 @@ struct GrinFfiResult grin_wallet_scan(uint64_t handle,
 struct GrinFfiResult grin_wallet_get_last_scanned_height(uint64_t handle);
 
 /*
- Reads the scan progress atomics. Takes no wallet lock.
+ Reads the scan progress atomics. Takes no wallet lock. `scanned_height`
+ may be an estimate during a batch; `saved_height` is the last height of
+ the last batch saved to the wallet database.
  */
 struct GrinFfiResult grin_wallet_scan_progress(uint64_t handle);
 
@@ -343,6 +350,16 @@ struct GrinFfiResult grin_tx_repost(uint64_t handle,
  Cancels a transaction by id or slate id and unlocks its inputs.
  */
 struct GrinFfiResult grin_tx_cancel(uint64_t handle, int64_t tx_id, const char *slate_id);
+
+/*
+ Returns `{"height": u64}`, the height of the block holding the kernel
+ whose excess is `excess_hex` (66 hex digits), or `{"height": null}` when
+ the node has no such kernel. The node searches from `min_height`; 0
+ searches the whole chain.
+ */
+struct GrinFfiResult grin_tx_kernel_height(uint64_t handle,
+                                           const char *excess_hex,
+                                           uint64_t min_height);
 
 #ifdef __cplusplus
 }  // extern "C"

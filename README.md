@@ -1,16 +1,25 @@
-# grin
+# Grin for Dart
 
-`grin` is a backend-neutral Grin wallet API for Dart. It defines wallet
-configuration, balances, transactions, Slatepacks, payment proofs, typed
-exceptions, events, amount conversion, and the `GrinWalletApi` and
-`GrinWalletBackend` interfaces.
+Dart and Flutter packages for [Grin](https://grin.mw) wallets.
 
-The package is pure Dart and contains no native code. Applications can write
-wallet logic against these interfaces and provide a backend such as
-`grin_native` in production or a lightweight fake in tests.
+| Package | Source | |
+|---|---|---|
+| [grin_native](https://pub.dev/packages/grin_native) | [`packages/grin_native`](packages/grin_native) | A native Grin wallet backend. A Dart build hook compiles the Grin wallet Rust crates and bundles them as a code asset. The package includes the wallet API, models and exceptions. |
+| [grin](https://pub.dev/packages/grin) | [`packages/grin`](packages/grin) | The same wallet API as a pure Dart package with no native code, for code and test fakes that should not depend on a backend. |
 
-Amounts are represented as `BigInt` nanogrin. Slatepack send, receive,
-invoice, finalization, cancellation, scanning, and payment-proof operations
-are exposed through the wallet interface.
+An application that uses Grin wallets depends on `grin_native` alone.
 
-The package source is in [`packages/grin`](packages/grin).
+The Rust crates come from
+[cypherstack/grin-wallet](https://github.com/cypherstack/grin-wallet), with
+Grin core from [cypherstack/grin](https://github.com/cypherstack/grin).
+
+## Development
+
+The repository is a pub workspace. `dart pub get` at the root resolves both
+packages, the example app and the test consumer. `dart run tool/ci.dart`
+runs the checks: the Rust tests and lints, the bindings check, and both
+packages' analysis and tests.
+
+## License
+
+MIT. See `LICENSE`.

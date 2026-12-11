@@ -1,13 +1,12 @@
 # Release build of grin-ffi for x86_64-pc-windows-msvc with the host
-# toolchain (rustup with the MSVC linker), and the export gate: 36 grin_
+# toolchain (rustup with the MSVC linker), and the export gate: 37 grin_
 # functions and no grin_test_ ones. This is what the build hook does on a
 # Windows host. Run in PowerShell:
 #
 #   tool\verify-windows.ps1 [-Flutter]
 #
 # -Flutter also builds the example app for Windows when flutter is on PATH.
-# Fetching the grin-wallet fork needs ssh read access to git.cypherstack.com
-# (or the fork's rev already in the cargo git database).
+# The grin-wallet fork is fetched from github.com/cypherstack/grin-wallet.
 param(
   [switch]$Flutter
 )
@@ -38,7 +37,7 @@ else {
     $std = @($exports | Where-Object { $_ -notlike 'grin_test_*' }).Count
     $test = @($exports | Where-Object { $_ -like 'grin_test_*' }).Count
     Write-Output "exports grin_ffi.dll: $std standard, $test test symbols"
-    if ($std -ne 36 -or $test -ne 0) { Write-Output 'EXPORT_FAIL'; $fail = $true }
+    if ($std -ne 37 -or $test -ne 0) { Write-Output 'EXPORT_FAIL'; $fail = $true }
   }
 }
 

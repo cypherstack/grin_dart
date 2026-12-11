@@ -1,4 +1,4 @@
-import 'package:grin/codec.dart';
+import 'package:grin_native/codec.dart';
 import 'package:grin_native/grin_native.dart';
 import 'package:test/test.dart';
 
@@ -64,6 +64,10 @@ void main() {
       expect(() => wallet.repost(txId: -1), throwsArgumentError);
       expect(() => wallet.cancelTransaction(txId: -1), throwsArgumentError);
       expect(() => wallet.exportPaymentProof(txId: -1), throwsArgumentError);
+      expect(
+        () => wallet.kernelHeight(excess: 'x', minHeight: -1),
+        throwsArgumentError,
+      );
       // The largest u32 index still works.
       expect((await wallet.getAddress(index: 0xFFFFFFFF)).index, 0xFFFFFFFF);
     });

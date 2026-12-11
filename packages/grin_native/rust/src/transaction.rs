@@ -1,5 +1,6 @@
 //! Transaction entry points: fee estimate, history, the S1/S2/S3 and
-//! I1/I2/I3 Slatepack flows, the synchronous HTTP send, repost and cancel.
+//! I1/I2/I3 Slatepack flows, the synchronous HTTP send, repost, cancel and
+//! the kernel height lookup.
 //!
 //! Locking: libwallet's `&mut WalletBackend` functions run with the wallet
 //! mutex held (`with_backend`). Functions that take the wallet `Arc`
@@ -19,12 +20,14 @@ use grin_core::core::Weighting;
 use grin_core::global;
 use grin_keychain::ExtKeychain;
 use grin_util::secp::key::SecretKey;
+use grin_util::secp::pedersen::Commitment;
 use grin_util::ToHex;
 use grin_wallet_impls::{HttpSlateSender, SlateSender};
 use grin_wallet_libwallet::api_impl::{foreign, owner};
 use grin_wallet_libwallet::{
-    Context, Error as LibwalletError, InitTxArgs, IssueInvoiceTxArgs, OutputStatus, Slate,
-    SlateState, SlatepackAddress, StoredProofInfo, TxLogEntry, TxLogEntryType, WalletBackend,
+    Context, Error as LibwalletError, InitTxArgs, IssueInvoiceTxArgs, NodeClient, OutputStatus,
+    Slate, SlateState, SlatepackAddress, StoredProofInfo, TxLogEntry, TxLogEntryType,
+    WalletBackend,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -392,6 +395,16 @@ fn check_returned_slate(returned: &Slate, issued_ttl: Option<u64>) -> Result<(),
 /// address; without one, the S2 must carry none. The Slatepack flow gets
 /// this from libwallet because it locks with the S1; the synchronous send
 /// locks with the S2, so it has to check first.
+/// Marks a refused answer from an HTTP recipient, so the caller can tell it
+/// from a failure of this wallet's own: `details.reason` is "bad_answer".
+/// A recipient that could not be reached stays an Http error.
+fn tag_bad_answer(e: GrinError) -> GrinError {
+    if e.code == GrinErrorCode::Http {
+        return e;
+    }
+    e.with_details(serde_json::json!({"reason": "bad_answer"}))
+}
+
 fn check_returned_proof(s1: &Slate, s2: &Slate) -> Result<(), GrinError> {
     let refused = |what: &str| GrinError::new(GrinErrorCode::Transaction, what.to_owned());
     match (&s1.payment_proof, &s2.payment_proof) {
@@ -923,6 +936,15 @@ struct SendArgs {
     ttl_blocks: Option<u64>,
     #[serde(default)]
     late_lock: Option<bool>,
+    /// Fee in nanogrin the sender reviewed. When set, a send whose fee comes
+    /// out different (its inputs were selected again from what the wallet
+    /// holds now) is refused before anything is locked or sent.
+    #[serde(default)]
+    expected_fee: Option<u64>,
+    /// Net nanogrin the recipient gets, as the sender reviewed it. Refused
+    /// the same way when it comes out different.
+    #[serde(default)]
+    expected_amount: Option<u64>,
 }
 
 impl SendArgs {
@@ -948,7 +970,46 @@ impl SendArgs {
     /// is built or locked.
     fn check(&self) -> Result<(), GrinError> {
         check_amount(self.amount)?;
+        // libwallet's late-lock context keeps the gross amount and finalizes
+        // without taking the fee out, so the reviewed net amount can never
+        // match: refuse it here instead of as changed terms.
+        if self.late_lock()
+            && self.amount_includes_fee.unwrap_or(false)
+            && self.expected_amount.is_some()
+        {
+            return Err(GrinError::invalid_argument(
+                "a late-lock send cannot take the fee out of its amount and \
+                 check the reviewed amount",
+            ));
+        }
         check_ttl_blocks(self.ttl_blocks)
+    }
+
+    /// Refuses a built S1 whose fee or net amount is not the reviewed one.
+    /// The error is a Transaction error whose `details.reason` is
+    /// "terms_changed", with the new and the expected values.
+    fn check_terms(&self, s1: &Slate) -> Result<(), GrinError> {
+        let fee = slate_fee(s1);
+        let amount = s1.amount;
+        let fee_ok = self.expected_fee.is_none_or(|f| f == fee);
+        let amount_ok = self.expected_amount.is_none_or(|a| a == amount);
+        if fee_ok && amount_ok {
+            return Ok(());
+        }
+        Err(GrinError::new(
+            GrinErrorCode::Transaction,
+            format!(
+                "the send would now pay {amount} nanogrin with a {fee} nanogrin fee, \
+                 not the reviewed amount and fee"
+            ),
+        )
+        .with_details(serde_json::json!({
+            "reason": "terms_changed",
+            "fee": fee,
+            "amount": amount,
+            "expected_fee": self.expected_fee,
+            "expected_amount": self.expected_amount,
+        })))
     }
 
     fn init_tx_args(
@@ -985,6 +1046,11 @@ pub unsafe extern "C" fn grin_tx_init_send(handle: u64, args_json: *const c_char
         let late_lock = args.late_lock();
         let slate = with_backend(&session, |w, mask| {
             let slate = owner::init_send_tx(w, mask, tx_args, false)?;
+            if let Err(e) = args.check_terms(&slate) {
+                // Building the S1 recorded only its context.
+                forget_context(w, mask, &slate.id);
+                return Err(e);
+            }
             // With late locking libwallet selects and locks inputs at
             // finalization instead.
             if !late_lock {
@@ -1086,7 +1152,13 @@ pub unsafe extern "C" fn grin_tx_send_http(handle: u64, args_json: *const c_char
         let late_lock = args.send.late_lock();
 
         let s1 = with_backend(&session, |w, mask| {
-            Ok(owner::init_send_tx(w, mask, tx_args, false)?)
+            let s1 = owner::init_send_tx(w, mask, tx_args, false)?;
+            // Before the recipient sees anything.
+            if let Err(e) = args.send.check_terms(&s1) {
+                forget_context(w, mask, &s1.id);
+                return Err(e);
+            }
+            Ok(s1)
         })?;
         // No wallet lock during the round trip, and nothing is locked yet.
         // An S2 that changed the kernel, the TTL or the payment proof is
@@ -1120,7 +1192,7 @@ pub unsafe extern "C" fn grin_tx_send_http(handle: u64, args_json: *const c_char
                     forget_context(w, mask, &s1.id);
                     Ok(())
                 });
-                return Err(e);
+                return Err(tag_bad_answer(e));
             }
         };
         let s3 = with_backend(&session, |w, mask| {
@@ -1581,6 +1653,61 @@ pub unsafe extern "C" fn grin_tx_cancel(
     }
 }
 
+/// Hex length of a kernel excess, a 33-byte Pedersen commitment.
+const EXCESS_HEX_LEN: usize = 66;
+
+/// Reads a kernel excess written as exactly 66 hex digits. Anything else,
+/// including whitespace or a `0x` prefix, is an invalid argument.
+fn parse_excess(hex: &str) -> Result<Commitment, GrinError> {
+    let invalid = || {
+        GrinError::invalid_argument(format!(
+            "excess_hex must be {EXCESS_HEX_LEN} hex digits (a 33-byte kernel excess)"
+        ))
+    };
+    if hex.len() != EXCESS_HEX_LEN || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    let bytes = grin_util::from_hex(hex).map_err(|_| invalid())?;
+    if bytes.len() != EXCESS_HEX_LEN / 2 {
+        return Err(invalid());
+    }
+    Ok(Commitment::from_vec(bytes))
+}
+
+#[derive(Serialize)]
+struct KernelHeightOut {
+    height: Option<u64>,
+}
+
+/// Returns `{"height": u64}`, the height of the block holding the kernel
+/// whose excess is `excess_hex` (66 hex digits), or `{"height": null}` when
+/// the node has no such kernel. The node searches from `min_height`; 0
+/// searches the whole chain.
+// The wallet mutex is only held to clone the node client.
+// # Safety
+// Every pointer argument must be NULL or point to a NUL-terminated string
+// that stays valid and unchanged until the call returns.
+#[no_mangle]
+pub unsafe extern "C" fn grin_tx_kernel_height(
+    handle: u64,
+    excess_hex: *const c_char,
+    min_height: u64,
+) -> GrinFfiResult {
+    ffi_guard! {
+        let session = get_session(handle)?;
+        let excess = parse_excess(read_str(&excess_hex, "excess_hex")?)?;
+        session.require_network()?;
+        let min = (min_height != 0).then_some(min_height);
+        let found = session
+            .node_client()?
+            .get_kernel(&excess, min, None)
+            .map_err(|e| GrinError::new(GrinErrorCode::Node, e.to_string()))?;
+        to_json(&KernelHeightOut {
+            height: found.map(|(_, height, _)| json_u64(height)),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1589,6 +1716,31 @@ mod tests {
     use grin_wallet_libwallet::{SlateVersion, VersionedSlate};
     use serde_json::{json, Value};
     use std::ffi::CString;
+
+    #[test]
+    fn excess_hex_must_be_66_hex_digits() {
+        let good = format!("08{}", "ab".repeat(32));
+        assert_eq!(parse_excess(&good).unwrap().0.to_vec(), from_hex(&good));
+        assert!(parse_excess(&good.to_uppercase()).is_ok());
+        for bad in [
+            String::new(),
+            good[..64].to_owned(),
+            format!("{good}00"),
+            format!("0x{}", &good[2..]),
+            format!(" {}", &good[1..]),
+            format!("+{}", &good[1..]),
+            format!("zz{}", &good[2..]),
+            // 66 bytes, but not 66 ASCII characters.
+            format!("\u{e9}{}", &good[2..]),
+        ] {
+            let e = parse_excess(&bad).unwrap_err();
+            assert_eq!(e.code, GrinErrorCode::InvalidArgument, "{bad:?}");
+        }
+    }
+
+    fn from_hex(s: &str) -> Vec<u8> {
+        grin_util::from_hex(s).unwrap()
+    }
 
     #[test]
     fn inputs_follow_from_the_fee() {
@@ -1695,6 +1847,20 @@ mod tests {
         assert!(!t.selection_strategy_is_use_all);
         assert_eq!(t.amount_includes_fee, Some(false));
         assert_eq!(t.late_lock, Some(false));
+        let late: SendArgs = serde_json::from_str(
+            r#"{"amount": 5, "late_lock": true, "amount_includes_fee": true,
+                "expected_amount": 4}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            late.init_tx_args(None).unwrap_err().code,
+            GrinErrorCode::InvalidArgument
+        );
+        let late: SendArgs = serde_json::from_str(
+            r#"{"amount": 5, "late_lock": true, "amount_includes_fee": true}"#,
+        )
+        .unwrap();
+        assert!(late.init_tx_args(None).is_ok());
         let a: SendArgs = serde_json::from_str(r#"{"amount": 0}"#).unwrap();
         assert_eq!(
             a.init_tx_args(None).unwrap_err().code,

@@ -1033,6 +1033,7 @@ fn synchronous_http_send_refuses_a_tampered_answer() {
     let e = attempt(url, true);
     server.join().unwrap();
     assert_eq!(e.0, TRANSACTION, "{}", e.1);
+    assert_eq!(e.1["details"]["reason"], "bad_answer", "{}", e.1);
     assert!(
         s(&e.1["message"]).contains("other than the one requested"),
         "{}",
@@ -1045,6 +1046,7 @@ fn synchronous_http_send_refuses_a_tampered_answer() {
     let e = attempt(url, true);
     server.join().unwrap();
     assert_eq!(e.0, TRANSACTION, "{}", e.1);
+    assert_eq!(e.1["details"]["reason"], "bad_answer", "{}", e.1);
     assert!(s(&e.1["message"]).contains("dropped"), "{}", e.1);
     unchanged();
 
@@ -1059,6 +1061,7 @@ fn synchronous_http_send_refuses_a_tampered_answer() {
     let e = attempt(url, false);
     server.join().unwrap();
     assert_eq!(e.0, SLATE, "{}", e.1);
+    assert_eq!(e.1["details"]["reason"], "bad_answer", "{}", e.1);
     assert!(s(&e.1["message"]).contains("kernel features"), "{}", e.1);
     unchanged();
 
@@ -1181,6 +1184,7 @@ fn synchronous_http_send() {
     )
     .unwrap_err();
     assert_eq!(e.0, HTTP, "{}", e.1);
+    assert_ne!(e.1["details"]["reason"], "bad_answer", "{}", e.1);
     let b = balance(alice, false);
     assert_eq!(u(&b["amount_currently_spendable"]), before);
     assert_eq!(u(&b["amount_locked"]), 0);
@@ -1471,6 +1475,95 @@ fn confirmed_height_of_a_send_without_change() {
     let b = entry(&txs(bob, true), &slate_id);
     assert_eq!(b["confirmed"], true, "{b}");
     assert_eq!(u(&b["confirmed_height"]), mined_at, "{b}");
+    close(alice);
+    close(bob);
+}
+
+fn kernel_height(handle: u64, excess: &str, min_height: u64) -> Result<Value, (i32, Value)> {
+    call!(grin_tx_kernel_height(
+        handle,
+        cs(excess).as_ptr(),
+        min_height
+    ))
+}
+
+#[test]
+fn kernel_height_of_a_send_without_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Height 4: one mature coinbase output of REWARD, sent whole, so Alice
+    // keeps no output that would give the send a confirmed height.
+    let (alice, bob) = alice_and_bob(tmp.path(), 4);
+    let s1 = init_send(
+        alice,
+        json!({
+            "amount": REWARD,
+            "min_confirms": 1,
+            "amount_includes_fee": true,
+            "recipient_address": address(bob),
+        }),
+    )
+    .unwrap();
+    let slate_id = s(&s1["slate_id"]).to_owned();
+    let s2 = receive(bob, &armored(&s1)).unwrap();
+    let s3 = finalize(alice, &armored(&s2), true).unwrap();
+    let excess = s(&s3["kernel_excess"]).to_owned();
+    // Mined straight away at height 5.
+    let mined_at = 5;
+    assert_eq!(mine(alice, 2), 7);
+
+    let a = entry(&txs(alice, true), &slate_id);
+    assert_eq!(a["confirmed"], true, "{a}");
+    assert!(a["confirmed_height"].is_null(), "{a}");
+    assert_eq!(a["kernel_excess"], excess.as_str());
+    let min = u(&a["kernel_lookup_min_height"]);
+    assert!(min <= mined_at, "{a}");
+
+    // Found: from the entry's lower bound, from the start of the chain,
+    // from the block itself, and by the other party.
+    for (handle, from) in [(alice, min), (alice, 0), (alice, mined_at), (bob, 0)] {
+        assert_eq!(
+            kernel_height(handle, &excess, from).unwrap(),
+            json!({ "height": mined_at }),
+            "from {from}"
+        );
+    }
+    // Upper case hex is the same excess.
+    assert_eq!(
+        kernel_height(alice, &excess.to_uppercase(), 0).unwrap(),
+        json!({ "height": mined_at })
+    );
+
+    // Not found: searching above the block, above the tip, or for a kernel
+    // that is not on the chain.
+    let unknown = format!("08{}", "11".repeat(32));
+    for (x, from) in [(&excess, mined_at + 1), (&excess, 1_000), (&unknown, 0)] {
+        assert_eq!(
+            kernel_height(alice, x, from).unwrap(),
+            json!({ "height": null }),
+            "{x} from {from}"
+        );
+    }
+
+    // Anything but 66 hex digits is refused before the node is asked.
+    for bad in [
+        String::new(),
+        excess[..64].to_owned(),
+        format!("{excess}00"),
+        format!("0x{}", &excess[2..]),
+        format!("{} ", &excess[1..]),
+        format!("zz{}", &excess[2..]),
+    ] {
+        assert_eq!(
+            code_of(kernel_height(alice, &bad, 0)),
+            INVALID_ARGUMENT,
+            "{bad:?}"
+        );
+    }
+    assert_eq!(
+        code_of(call!(grin_tx_kernel_height(alice, ptr::null(), 0))),
+        INVALID_ARGUMENT
+    );
+    assert_eq!(code_of(kernel_height(u64::MAX, &excess, 0)), INVALID_HANDLE);
     close(alice);
     close(bob);
 }
@@ -1972,4 +2065,210 @@ fn cancel_a_late_locked_send() {
     assert_eq!(code_of(cancel(alice, &slate_id)), NOT_FOUND);
     close(alice);
     close(bob);
+}
+
+/// A send or an invoice the wallet makes to itself leaves two log entries
+/// under one slate id. Cancelling either one, by slate id or by tx id,
+/// cancels both and unlocks the inputs, and the slate cannot be received
+/// or finalized again. A refresh after the TTL cancels both halves too.
+#[test]
+fn cancel_a_transaction_to_self() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (alice, bob) = alice_and_bob(tmp.path(), 5);
+    let spendable = u(&balance(alice, true)["amount_currently_spendable"]);
+    let amount = 10 * GRIN;
+    let kinds = |slate_id: &str| {
+        let mut k: Vec<String> = entries(alice, slate_id)
+            .iter()
+            .map(|t| s(&t["type"]).to_owned())
+            .collect();
+        k.sort();
+        k
+    };
+    let both = |sent: &str, received: &str| vec![received.to_owned(), sent.to_owned()];
+    let released = || {
+        let b = balance(alice, false);
+        assert_eq!(u(&b["amount_currently_spendable"]), spendable, "{b}");
+        assert_eq!(u(&b["amount_locked"]), 0, "{b}");
+        assert_eq!(u(&b["amount_awaiting_finalization"]), 0, "{b}");
+    };
+
+    // A Slatepack send received by the same wallet, cancelled by slate id.
+    let s1 = init_send(alice, json!({"amount": amount, "min_confirms": 1})).unwrap();
+    let slate_id = s(&s1["slate_id"]).to_owned();
+    let s2 = receive(alice, &armored(&s1)).unwrap();
+    assert_eq!(kinds(&slate_id), both("TxSent", "TxReceived"));
+    assert_eq!(
+        cancel(alice, &slate_id).unwrap(),
+        json!({"cancelled": true})
+    );
+    assert_eq!(
+        kinds(&slate_id),
+        both("TxSentCancelled", "TxReceivedCancelled")
+    );
+    released();
+    // Nothing is left to cancel, and the slate goes no further.
+    assert_eq!(code_of(cancel(alice, &slate_id)), TRANSACTION);
+    let e = receive(alice, &armored(&s1)).unwrap_err();
+    assert_eq!(e.0, TRANSACTION, "{}", e.1);
+    assert!(finalize(alice, &armored(&s2), false).is_err());
+    assert_eq!(
+        kinds(&slate_id),
+        both("TxSentCancelled", "TxReceivedCancelled")
+    );
+    released();
+
+    // Cancelling the received half by tx id takes the sent half with it.
+    let s1 = init_send(alice, json!({"amount": amount, "min_confirms": 1})).unwrap();
+    let slate_id = s(&s1["slate_id"]).to_owned();
+    receive(alice, &armored(&s1)).unwrap();
+    let received = entries(alice, &slate_id)
+        .into_iter()
+        .find(|t| t["type"] == "TxReceived")
+        .unwrap();
+    let v = call!(grin_tx_cancel(
+        alice,
+        u(&received["id"]) as i64,
+        ptr::null()
+    ))
+    .unwrap();
+    assert_eq!(v, json!({"cancelled": true}));
+    assert_eq!(
+        kinds(&slate_id),
+        both("TxSentCancelled", "TxReceivedCancelled")
+    );
+    released();
+
+    // The wallet's own invoice, paid by itself and cancelled by slate id.
+    let i1 = issue_invoice(alice, amount);
+    let own_id = s(&i1["slate_id"]).to_owned();
+    let i2 = process_invoice(alice, &armored(&i1)).unwrap();
+    assert_eq!(kinds(&own_id), both("TxSent", "TxReceived"));
+    assert_eq!(cancel(alice, &own_id).unwrap(), json!({"cancelled": true}));
+    assert_eq!(
+        kinds(&own_id),
+        both("TxSentCancelled", "TxReceivedCancelled")
+    );
+    released();
+    assert!(finalize_invoice(alice, &armored(&i2), false).is_err());
+    released();
+
+    // A self-send whose TTL runs out: the refresh cancels both halves.
+    let s1 = init_send(
+        alice,
+        json!({"amount": amount, "min_confirms": 1, "ttl_blocks": 2}),
+    )
+    .unwrap();
+    let slate_id = s(&s1["slate_id"]).to_owned();
+    receive(alice, &armored(&s1)).unwrap();
+    mine(bob, 3);
+    txs(alice, true);
+    assert_eq!(
+        kinds(&slate_id),
+        both("TxSentCancelled", "TxReceivedCancelled")
+    );
+    let b = balance(alice, true);
+    assert_eq!(u(&b["amount_locked"]), 0, "{b}");
+    assert_eq!(u(&b["amount_awaiting_finalization"]), 0, "{b}");
+    close(alice);
+    close(bob);
+}
+
+fn terms_changed(r: Result<Value, (i32, Value)>, what: &str) -> Value {
+    let (code, e) = r.expect_err(what);
+    assert_eq!(code, TRANSACTION, "{what}: {e}");
+    assert_eq!(e["details"]["reason"], "terms_changed", "{what}: {e}");
+    e
+}
+
+/// A send built with a reviewed fee and net amount that no longer come out
+/// is refused before anything is locked, recorded or sent.
+#[test]
+fn sends_refuse_terms_that_changed_since_review() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (alice, _bob) = alice_and_bob(tmp.path(), 5);
+    let amount = 10 * GRIN;
+    let estimate = call!(grin_tx_estimate_fee(alice, amount, 1, false, false)).unwrap();
+    let fee = u(&estimate["fee"]);
+    let before = balance(alice, false);
+    let entries_before = txs(alice, false)["txs"].as_array().unwrap().len();
+    let unchanged = |what: &str| {
+        let b = balance(alice, false);
+        assert_eq!(b["amount_locked"], 0, "{what}");
+        assert_eq!(
+            b["amount_currently_spendable"], before["amount_currently_spendable"],
+            "{what}"
+        );
+        assert_eq!(
+            txs(alice, false)["txs"].as_array().unwrap().len(),
+            entries_before,
+            "{what}"
+        );
+    };
+
+    let send = |expected_fee: u64, expected_amount: u64| {
+        init_send(
+            alice,
+            json!({
+                "amount": amount,
+                "min_confirms": 1,
+                "expected_fee": expected_fee,
+                "expected_amount": expected_amount,
+            }),
+        )
+    };
+    let e = terms_changed(send(fee - 1, amount), "lower fee");
+    assert_eq!(u(&e["details"]["fee"]), fee);
+    assert_eq!(u(&e["details"]["expected_fee"]), fee - 1);
+    unchanged("init send, fee");
+    terms_changed(send(fee, amount + 1), "other amount");
+    unchanged("init send, amount");
+
+    // The HTTP send is refused before it contacts the recipient: nobody
+    // listens on port 1, which would be an Http error.
+    let e = send_http(
+        alice,
+        json!({
+            "amount": amount,
+            "min_confirms": 1,
+            "recipient_url_or_address": "http://127.0.0.1:1",
+            "expected_fee": fee + 1,
+        }),
+    );
+    terms_changed(e, "http send");
+    unchanged("http send");
+
+    // With the fee taken out of the amount the recipient gets less.
+    let all = call!(grin_tx_estimate_fee(alice, amount, 1, false, true)).unwrap();
+    let net = u(&all["net_amount"]);
+    terms_changed(
+        init_send(
+            alice,
+            json!({
+                "amount": amount,
+                "min_confirms": 1,
+                "amount_includes_fee": true,
+                "expected_amount": amount,
+            }),
+        ),
+        "amount includes fee",
+    );
+    unchanged("amount includes fee");
+
+    let v = init_send(
+        alice,
+        json!({
+            "amount": amount,
+            "min_confirms": 1,
+            "amount_includes_fee": true,
+            "expected_fee": u(&all["fee"]),
+            "expected_amount": net,
+        }),
+    )
+    .unwrap();
+    assert_eq!(u(&v["amount"]), net);
+    let v = send(fee, amount).unwrap();
+    assert_eq!(u(&v["fee"]), fee);
+    assert_eq!(u(&v["amount"]), amount);
+    close(alice);
 }

@@ -3,8 +3,8 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:isolate';
 
-import 'package:grin/codec.dart';
-import 'package:grin/grin.dart';
+import 'package:grin_native/codec.dart';
+import 'package:grin_native/grin.dart';
 import 'package:meta/meta.dart';
 
 import '../ffi/bindings.g.dart' as bindings;
@@ -187,12 +187,19 @@ class GrinWalletClient implements GrinWalletApi, Finalizable {
   /// It is stateless, so no wallet's [GrinWalletConfig.networkEnabled]
   /// applies to it.
   ///
+  /// Both public networks answer those two calls. With a [network] of
+  /// [GrinNetwork.mainnet] or [GrinNetwork.testnet] the node is also asked
+  /// for that network's genesis block, and a node on another network
+  /// throws [GrinNodeException] whose [GrinException.wrongNetwork] is true.
+  /// The test chains are not checked.
+  ///
   /// Throws [GrinNodeException] when it cannot be reached and
   /// [GrinInvalidArgumentException] for a bad URL or proxy.
   static Future<GrinNodeInfo> testNodeConnection({
     required String nodeUrl,
     String? apiSecret,
     String? socksProxy,
+    GrinNetwork? network,
   }) => Isolate.run(() {
     return usingSecretArena((arena) {
       final json = decodeJsonObject(
@@ -201,6 +208,7 @@ class GrinWalletClient implements GrinWalletApi, Finalizable {
             toCString(nodeUrl, arena),
             toCStringSecretOrNull(apiSecret, arena),
             toCStringOrNull(socksProxy, arena),
+            network?.value ?? -1,
           ),
         ),
       );
@@ -680,6 +688,14 @@ class GrinWalletClient implements GrinWalletApi, Finalizable {
   }
 
   @override
+  Future<int?> kernelHeight({required String excess, int? minHeight}) {
+    _ensureOpen();
+    final nativeMinHeight = requireU64(minHeight ?? 0, 'minHeight');
+    final handle = _handle;
+    return _enqueue(() => _kernelHeight(handle, excess, nativeMinHeight));
+  }
+
+  @override
   Future<GrinPaymentProof> exportPaymentProof({int? txId, String? slateId}) {
     _ensureOpen();
     final handle = _handle;
@@ -1051,6 +1067,22 @@ class GrinWalletClient implements GrinWalletApi, Finalizable {
       );
     });
   });
+
+  static Future<int?> _kernelHeight(int handle, String excess, int minHeight) =>
+      Isolate.run(() {
+        return usingSecretArena((arena) {
+          final json = decodeJsonObject(
+            unwrapFfiResult(
+              bindings.grin_tx_kernel_height(
+                handle,
+                toCString(excess, arena),
+                minHeight,
+              ),
+            ),
+          );
+          return readOptionalInt(json['height'], 'height');
+        });
+      });
 
   static Future<GrinPaymentProof> _exportPaymentProof(
     int handle,

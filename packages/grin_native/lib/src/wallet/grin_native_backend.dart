@@ -1,4 +1,4 @@
-import 'package:grin/grin.dart';
+import 'package:grin_native/grin.dart';
 
 import 'grin_wallet_client.dart';
 
@@ -35,10 +35,12 @@ final class GrinNativeBackend implements GrinWalletBackend {
     required String nodeUrl,
     String? apiSecret,
     String? socksProxy,
+    GrinNetwork? network,
   }) => GrinWalletClient.testNodeConnection(
     nodeUrl: nodeUrl,
     apiSecret: apiSecret,
     socksProxy: socksProxy,
+    network: network,
   );
 
   @override

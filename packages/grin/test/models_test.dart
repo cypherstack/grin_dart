@@ -47,6 +47,23 @@ void main() {
     });
   });
 
+  group('error reasons', () {
+    GrinException error(int code, String reason) => GrinException.fromJson(
+      code,
+      '{"code":$code,"message":"m","details":{"reason":"$reason"}}',
+    );
+
+    test('each reason sets only its own flag', () {
+      final bad = error(11, 'bad_answer');
+      expect(bad, isA<GrinSlateException>());
+      expect(bad.badAnswer, isTrue);
+      expect(bad.termsChanged, isFalse);
+      expect(error(12, 'bad_answer').badAnswer, isTrue);
+      expect(error(12, 'terms_changed').badAnswer, isFalse);
+      expect(error(9, 'wrong_network').badAnswer, isFalse);
+    });
+  });
+
   group('models', () {
     test('GrinWalletConfig.toJson matches config_json', () {
       const config = GrinWalletConfig(
@@ -137,6 +154,33 @@ void main() {
             }),
           ),
         ),
+      );
+    });
+
+    test('GrinScanProgress.fromJson reads saved_height', () {
+      final json = <String, Object?>{
+        'is_scanning': true,
+        'cancel_requested': false,
+        'start_height': 1,
+        'scanned_height': 15000,
+        'saved_height': 10001,
+        'tip_height': 30000,
+        'progress_pct': 49,
+      };
+      final progress = GrinScanProgress.fromJson(json);
+      expect(progress.scannedHeight, 15000);
+      expect(progress.savedHeight, 10001);
+      expect(progress.toString(), contains('saved: 10001'));
+      expect(progress, GrinScanProgress.fromJson(Map.of(json)));
+      expect(
+        GrinScanProgress.fromJson(Map.of(json)).hashCode,
+        progress.hashCode,
+      );
+      final other = GrinScanProgress.fromJson({...json, 'saved_height': 1});
+      expect(progress, isNot(equals(other)));
+      expect(
+        () => GrinScanProgress.fromJson({...json}..remove('saved_height')),
+        throwsFormatException,
       );
     });
 

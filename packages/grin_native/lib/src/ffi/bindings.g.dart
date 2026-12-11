@@ -41,19 +41,25 @@ external GrinFfiResult grin_mnemonic_generate(int word_count);
 @ffi.Native<GrinFfiResult Function(ffi.Pointer<ffi.Char>)>()
 external GrinFfiResult grin_mnemonic_validate(ffi.Pointer<ffi.Char> mnemonic);
 
-/// Checks a node without a wallet: `get_version` then `get_tip`. Neither call
-/// reads the chain type, so this needs no network parameter.
+/// Checks a node without a wallet: `get_version`, then `get_tip`. With a
+/// `network` of 0 (mainnet) or 1 (testnet) it then asks for that chain's
+/// genesis kernel at height 0, because both networks answer the first two
+/// calls; a node on another chain fails with a Node error whose
+/// `details.reason` is "wrong_network". A negative `network` skips that
+/// check, and the test chains (2 and 3) have none.
 @ffi.Native<
   GrinFfiResult Function(
     ffi.Pointer<ffi.Char>,
     ffi.Pointer<ffi.Char>,
     ffi.Pointer<ffi.Char>,
+    ffi.Int32,
   )
 >()
 external GrinFfiResult grin_node_test_connection(
   ffi.Pointer<ffi.Char> node_url,
   ffi.Pointer<ffi.Char> api_secret,
   ffi.Pointer<ffi.Char> socks_proxy,
+  int network,
 );
 
 /// Exports the payment proof of a transaction by id or slate id.
@@ -185,6 +191,19 @@ external GrinFfiResult grin_tx_init_send(
 external GrinFfiResult grin_tx_issue_invoice(
   int handle,
   ffi.Pointer<ffi.Char> args_json,
+);
+
+/// Returns `{"height": u64}`, the height of the block holding the kernel
+/// whose excess is `excess_hex` (66 hex digits), or `{"height": null}` when
+/// the node has no such kernel. The node searches from `min_height`; 0
+/// searches the whole chain.
+@ffi.Native<
+  GrinFfiResult Function(ffi.Uint64, ffi.Pointer<ffi.Char>, ffi.Uint64)
+>()
+external GrinFfiResult grin_tx_kernel_height(
+  int handle,
+  ffi.Pointer<ffi.Char> excess_hex,
+  int min_height,
 );
 
 /// Pays an I1 invoice, locks the inputs and returns the I2 Slatepack.
@@ -354,7 +373,9 @@ external GrinFfiResult grin_wallet_scan(
 @ffi.Native<GrinFfiResult Function(ffi.Uint64)>()
 external GrinFfiResult grin_wallet_scan_cancel(int handle);
 
-/// Reads the scan progress atomics. Takes no wallet lock.
+/// Reads the scan progress atomics. Takes no wallet lock. `scanned_height`
+/// may be an estimate during a batch; `saved_height` is the last height of
+/// the last batch saved to the wallet database.
 @ffi.Native<GrinFfiResult Function(ffi.Uint64)>()
 external GrinFfiResult grin_wallet_scan_progress(int handle);
 
